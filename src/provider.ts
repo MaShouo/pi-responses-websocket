@@ -10,8 +10,12 @@ import {
   createGrammarToolInputProperties, buildBaseOptions, resolveSamplingParams,
   clampOpenAIPromptCacheKey, type ConvertResponsesMessagesOptions,
 } from "./pi-internals.ts";
-import { ResponsesSocketPool, responsesUrl, WebSocketTransportError, type ResponseBody, type SocketLease, type WireEvent } from "./transport.ts";
+import {
+  ResponsesSocketPool, responsesUrl, WebSocketMessageTooLargeError, WebSocketTransportError,
+  type ResponseBody, type SocketLease, type WireEvent,
+} from "./transport.ts";
 import { sseEvents } from "./sse.ts";
+import { codexWebSocket } from "./codex.ts";
 
 export const PROVIDER_ID = "responses-websocket";
 type ResponsesModel = Model<"openai-responses">;
@@ -96,8 +100,9 @@ function validateBody(payload: unknown): ResponseBody {
 class ContinuationRejected extends Error {}
 class WebSocketUnsupported extends Error {}
 
-async function* parsedEvents(events: AsyncIterable<WireEvent>, model: ResponsesModel, options: OpenAIResponsesOptions, recoverContinuation = false): AsyncGenerator<ParsedEvent> {
+async function* parsedEvents(events: AsyncIterable<WireEvent>, model: ResponsesModel, options: OpenAIResponsesOptions, recoverContinuation = false, observe?: (raw: WireEvent) => void): AsyncGenerator<ParsedEvent> {
   for await (const raw of events) {
+    observe?.(raw);
     await options.onProviderStreamEvent?.(raw, model);
     if (raw.type === "error" || raw.type === "response.failed") {
       const response = raw.response as { error?: { code?: string } } | undefined;
@@ -134,7 +139,8 @@ export function createResponsesWebSocketApi(pool = new ResponsesSocketPool()): P
     // Best-effort callers (e.g. cache warming) may explicitly disable retries.
     // They can follow existing SSE affinity, but must not change the user turn.
     const sharedTurn = pool.getUserTurn(options.sessionId);
-    const userTurn = options.maxRetries === 0 ? { ...sharedTurn } : sharedTurn;
+    const userTurn = options.maxRetries === 0
+      ? { ...sharedTurn, codexTurnStates: new Map(sharedTurn.codexTurnStates) } : sharedTurn;
     const output: AssistantMessage = {
       role: "assistant", api: rawModel.api, provider: rawModel.provider, model: rawModel.id,
       timestamp: Date.now(), content: [], stopReason: "pending",
@@ -152,12 +158,18 @@ export function createResponsesWebSocketApi(pool = new ResponsesSocketPool()): P
         const replacement = await options.onPayload?.(initialBody, model);
         const body = validateBody(replacement ?? initialBody);
         const headers = headersFor(model, options);
+        const url = responsesUrl(model.baseUrl);
+        const codex = codexWebSocket(url, headers, userTurn.codexTurnStates);
         const transport = options.transport ?? "auto";
         let started = false;
         const start = () => { if (!started) { started = true; events.push({ type: "start", partial: output }); } };
         const http = async () => {
-          await processResponsesStream(parsedEvents(sseEvents(model.baseUrl, body, headers, options,
-            async response => { await options.onResponse?.(response, model); }, start), model, options), output, events, model, {
+          const rawEvents = sseEvents(model.baseUrl, body, codex?.httpHeaders() ?? headers, options,
+            async response => {
+              if (response.status >= 200 && response.status < 300) codex?.remember(response.headers);
+              await options.onResponse?.(response, model);
+            }, start);
+          await processResponsesStream(parsedEvents(rawEvents, model, options, false, codex?.observe), output, events, model, {
             grammarToolInputProperties: conversion.grammarToolInputProperties,
           });
         };
@@ -171,15 +183,19 @@ export function createResponsesWebSocketApi(pool = new ResponsesSocketPool()): P
           for (let attempt = 0; attempt < maxAttempts; attempt++) {
             try {
               lease = await pool.acquire({
-                url: responsesUrl(model.baseUrl), headers,
+                url, headers: codex?.wsHeaders ?? headers, poolScope: codex?.poolScope,
                 sessionId: options.cacheRetention === "none" ? undefined : options.sessionId,
                 signal: options.signal, connectTimeoutMs: options.websocketConnectTimeoutMs, idleTimeoutMs: options.timeoutMs,
-                onHandshake: async response => { await options.onResponse?.(response, model); },
+                onHandshake: async response => {
+                  codex?.remember(response.headers);
+                  await options.onResponse?.(response, model);
+                },
               });
               start();
               // Retries always replay the saved full body, never a stale delta.
               const cached = attempt === 0 && transport !== "websocket" && options.cacheRetention !== "none";
-              await processResponsesStream(parsedEvents(lease.events(body, cached), model, options, true), output, events, model, {
+              const rawEvents = lease.events(body, cached, codex?.wsBody);
+              await processResponsesStream(parsedEvents(rawEvents, model, options, true, codex?.observe), output, events, model, {
                 grammarToolInputProperties: conversion.grammarToolInputProperties,
               });
               break;
@@ -189,6 +205,7 @@ export function createResponsesWebSocketApi(pool = new ResponsesSocketPool()): P
                 error instanceof ContinuationRejected && (lease?.usedContinuation || continuationRejected);
               if (transport !== "auto" || options.signal?.aborted || lease?.receivedOutput || output.content.length ||
                   body.previous_response_id || !recoverable) throw error;
+              const messageTooLarge = error instanceof WebSocketMessageTooLargeError;
               continuationRejected ||= error instanceof ContinuationRejected;
               lease?.release();
               lease = undefined;
@@ -199,7 +216,7 @@ export function createResponsesWebSocketApi(pool = new ResponsesSocketPool()): P
               delete output.rawStopReason;
               delete output.errorMessage;
               output.stopReason = "pending";
-              if (attempt + 1 < maxAttempts && !userTurn.useSse) {
+              if (!messageTooLarge && attempt + 1 < maxAttempts && !userTurn.useSse) {
                 await delay(250 * 2 ** attempt, undefined, { signal: options.signal });
                 // Another request in this user turn may have selected SSE while
                 // this request was waiting. Do not restart WS in that case.
@@ -208,7 +225,7 @@ export function createResponsesWebSocketApi(pool = new ResponsesSocketPool()): P
               userTurn.useSse = true;
               output.diagnostics = [{ type: "responses_ws_fallback", timestamp: Date.now(),
                 details: { from: "websocket", to: "sse", attempts: attempt + 1,
-                  reason: continuationRejected ? "continuation_not_found" : "transport_unavailable" } }];
+                  reason: messageTooLarge ? "message_too_large" : continuationRejected ? "continuation_not_found" : "transport_unavailable" } }];
               await http();
               break;
             }

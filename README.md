@@ -94,6 +94,18 @@ pi
 
 中间层向上游发送什么凭据由中间层配置决定，扩展只管理连接的这一跳。
 
+### Codex WebSocket v2
+
+官方 ChatGPT Codex endpoint（`https://chatgpt.com/backend-api/codex`）自动使用 Codex 兼容模式。如果自定义网关要求 Codex 线协议，在该 provider 的 `headers` 中显式启用：
+
+```json
+"headers": { "OpenAI-Beta": "responses_websockets=2026-02-06" }
+```
+
+兼容模式在握手时发送上述 beta 标记，在 WS 的 `response.create` 内发送 `stream: true`。服务端从握手或元数据事件给出的 `x-codex-turn-state` 会在同一用户轮次内复用：WS 通过 `client_metadata` 发送，SSE 通过请求头发送；下一条用户消息重置。回退到 SSE 时会去掉这个 WS beta 标记，保留其他 beta 标记。认证仍沿用 Pi 配置，插件不负责获取 ChatGPT OAuth 凭据。
+
+普通 Responses 网关无需加这个 header，现有默认传输和请求格式不变。
+
 ### 与 openai-responses-instructions 一起使用
 
 两个扩展可以同时加载：WS provider 会调用 Pi 的 `before_provider_request`，因此可将首条 system/developer 消息提升到顶层 `instructions`，WS 增量比较和 SSE 回退均使用转换后的请求。
@@ -156,6 +168,7 @@ npm test
 
 - 握手返回 `404` / `405` / `426` / `5xx`，或建立连接失败时，可以重试，耗尽后回退。
 - WS 开始返回内容前的传输故障或响应等待超时，可以回退。已收到文本、推理、工具调用或其他输出事件后，**不自动重发**，包括尚在队列中未展示的输出。
+- 自动模式下，若实际 WS 请求帧的 UTF-8 字节数超过握手通告的 `x-codex-websocket-max-message-bytes`，跳过 WS 上传，直接用完整请求走 SSE；收到任何响应帧前若服务端以 `1009` 拒绝，也直接回退。两种情况都跳过 WS 重试，本用户轮次保持 SSE。强制 WS 模式只报错，调用方自带 `previous_response_id` 时同样不自动回退。
 - 明确返回 `websocket_not_supported` / `unsupported_websocket_protocol` 可以回退。
 - `websocket_connection_limit_reached` 按 Codex 的做法视为可恢复的连接到期错误，即使 WS 错误事件附带 `status: 400`：关闭旧连接，新建 WS 并用完整历史重试，不携带旧增量引用；恢复后可继续增量续接。重试耗尽才回退 SSE。该处理仍受“已收到输出不重发”、取消及强制传输模式限制，不改变普通 HTTP 400 的处理。
 - 扩展生成的增量续接收到 `previous_response_not_found` / `previous_response_id_not_found` 时，使用保存的完整历史、不带旧引用重试 WS，耗尽后回退 SSE。调用方自带 `previous_response_id` 时不猜测完整历史，不自动重试或回退。
@@ -177,7 +190,7 @@ npm test
 - `onPayload` 每次逻辑调用只执行一次；WS 重试和 SSE 回退沿用其完整结果，不重复执行变换。`onResponse` 在每次新 WS 握手成功时报告 101，HTTP 时报告实际状态；`onProviderStreamEvent` 按尝试收到原始事件，因此一次逻辑调用可能报告多次握手及失败尝试的元数据事件。
 - WS 使用 Node `ws` 直接连接，不使用 `fetch`；HTTP 使用 `options.fetch` 或全局 `fetch`。扩展不额外配置 `HTTP_PROXY` / `HTTPS_PROXY`，实际 HTTP 代理行为由宿主 fetch 决定。
 
-支持标准 Responses 协议并不等于实现某个网关特有的会话恢复、路由 nonce 或 Codex 全套功能。本版不处理这些专用协议，也不提供后台生成、预热、原生压缩、搜索或生图工具。
+扩展实现前台 Responses 流式请求。取消仍关闭连接；不使用 Codex 的 `response.interrupt`，也不提供后台生成、预热、原生压缩、搜索或生图工具。
 
 ## 开发与验证
 
@@ -190,7 +203,7 @@ npm pack --dry-run
 
 测试仅使用 loopback WebSocket 服务、临时 Pi 配置和合成 Key，不读取用户凭据，不向生产模型发送请求。覆盖文本/Unicode、推理、用量、工具增量与全量重放、图片输入与工具图片结果、跨 provider 历史、连接隔离、hooks、取消、超时、握手拒绝和未完成工具调用。
 
-本机验证：`npm run check` 通过，`npm test` **116/116 通过**。新增连接到期错误的三种事件封装、换连接全量恢复后重新增量续接、重试耗尽回退，以及输出后禁止重放等测试。覆盖 WS 最多 4 次尝试、重试成功、工具续轮保持 SSE、新用户轮次重置、取消退避、调用方重试上限，以及实际 Pi CLI 在同一进程处理两条用户消息时分别重新尝试 WS。另包括大小写不敏感的 `*-ws` / `*_ws` 识别、运行中模型切换注册、连接池关闭，以及实际 Pi CLI 对 `OpenAI-ws` / `OpenAI-WS` / `GPT-WS` / `custom-Ws` 及下划线版本的 WS 请求和 SSE 回退。普通 `OpenAI` 和 `OpenAI-ws-extra` 仍使用原有 HTTP 路径；旧名称 `responses-websocket` 保持兼容。本轮未设置可选的 `PI_RESPONSES_WS_TEST_INSTRUCTIONS`，未运行实际 companion 扩展兼容测试。
+测试还覆盖连接到期恢复、重试耗尽回退、Codex 轮次路由与增量续接，以及实际 Pi CLI 的 provider 识别与 WS/SSE 切换。
 
 `PI_RESPONSES_WS_TEST_CLI` 可指定另一个 Pi `dist/cli.js` 路径，验证实际宿主加载。未进行真实 Sub2API/AIO/官方 API 联调；部署端是否启用 WebSocket、模型/配额是否可用仍由部署配置决定。
 

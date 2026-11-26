@@ -30,6 +30,7 @@ function sse(res: ServerResponse, data = events()) {
 }
 async function setup(t: TestContext, config: {
   reject?: number | ((attempt: number) => number | undefined);
+  maxMessageBytes?: (attempt: number) => number;
   ws?: (socket: WebSocket, body: JsonObject, n: number) => void;
   http?: (res: ServerResponse, body: JsonObject, req: IncomingMessage) => void;
 } = {}) {
@@ -46,6 +47,9 @@ async function setup(t: TestContext, config: {
     else sse(res);
   });
   const wss = new WebSocketServer({ noServer: true });
+  wss.on("headers", headers => {
+    if (config.maxMessageBytes) headers.push(`x-codex-websocket-max-message-bytes: ${config.maxMessageBytes(upgrades)}`);
+  });
   server.on("upgrade", (req, socket, head) => {
     upgrades++;
     const rejection = typeof config.reject === "function" ? config.reject(upgrades) : config.reject;
@@ -151,6 +155,86 @@ test("sse skips WS, honors custom fetch and header override", async t => {
   assert.equal(f.httpRequests[0].headers.authorization, "Bearer alternate");
 });
 
+test("Codex v2 replays turn state on a new socket and as an HTTP fallback header", async t => {
+  const f = await setup(t, { ws: (socket, _body, n) => {
+    if (n === 1) socket.send(JSON.stringify({ type: "codex.response.metadata", headers: { "x-codex-turn-state": "same-turn" } }));
+    socket.send(JSON.stringify({ type: "error", status: 400, error: { code: "websocket_connection_limit_reached" } }));
+  } });
+  const selected = { ...f.selected, headers: {
+    "OpenAI-Beta": "other=1, responses_websockets=2026-02-06",
+    "X-Codex-Turn-State": "caller-seed",
+  } };
+  const result = await f.api.streamSimple(selected, context(), { ...opts, maxRetries: 1,
+    onPayload: body => { (body as JsonObject).client_metadata = { custom: "kept" }; },
+  }).result();
+  assert.equal(result.stopReason, "stop", result.errorMessage);
+  assert.equal(f.upgrades(), 2);
+  assert.deepEqual(f.wsBodies[0].client_metadata, { custom: "kept", "x-codex-turn-state": "caller-seed" });
+  assert.deepEqual(f.wsBodies[1].client_metadata, { custom: "kept", "x-codex-turn-state": "same-turn" });
+  assert.equal(f.httpRequests[0].headers["x-codex-turn-state"], "same-turn");
+  assert.equal(f.httpRequests[0].headers["openai-beta"], "other=1");
+  assert.deepEqual(f.posts[0].client_metadata, { custom: "kept" });
+});
+
+test("advertised WS size limit checks UTF-8 bytes and skips upload and retries above the limit", async t => {
+  const body = { model: model.id, input: [{ role: "user", content: "你好 🌏" }] };
+  const size = Buffer.byteLength(JSON.stringify({ ...body, type: "response.create" }));
+  const f = await setup(t, { maxMessageBytes: attempt => attempt === 1 ? size - 1 : size });
+  const call = { ...opts, onPayload: () => body };
+  const fallback = await f.api.streamSimple(f.selected, context(), call).result();
+  assert.equal(fallback.stopReason, "stop", fallback.errorMessage);
+  assert.deepEqual(fallback.diagnostics?.[0].details, {
+    from: "websocket", to: "sse", attempts: 1, reason: "message_too_large",
+  });
+  assert.equal(f.upgrades(), 1);
+  assert.deepEqual(f.wsBodies, []);
+  assert.deepEqual(f.posts, [{ ...body, stream: true }]);
+
+  await f.api.streamSimple(f.selected, context(), call).result();
+  assert.equal(f.upgrades(), 1);
+  assert.equal(f.posts.length, 2, "same user turn stays on SSE");
+  f.pool.beginUserTurn(opts.sessionId);
+  const exactLimit = await f.api.streamSimple(f.selected, context(), call).result();
+  assert.equal(exactLimit.responseId, "resp_ws");
+  assert.equal(f.upgrades(), 2);
+  assert.deepEqual(f.wsBodies, [{ ...body, type: "response.create" }]);
+
+  const strict = await f.api.streamSimple(f.selected, context(), {
+    ...call, transport: "websocket", onPayload: () => ({ ...body, input: [...body.input, ...body.input] }),
+  }).result();
+  assert.equal(strict.stopReason, "error");
+  assert.match(strict.errorMessage!, /peer's message size limit/);
+  assert.equal(f.upgrades(), 2, "the reused connection retains its original limit");
+  assert.equal(f.wsBodies.length, 1);
+  assert.equal(f.posts.length, 2, "forced WS never falls back");
+});
+
+test("WS close 1009 before any response frame immediately falls back", async t => {
+  const f = await setup(t, { ws: socket => socket.close(1009) });
+  const result = await f.api.streamSimple(f.selected, context(), opts).result();
+  assert.equal(result.responseId, "resp_sse", result.errorMessage);
+  assert.equal(result.diagnostics?.[0].details?.reason, "message_too_large");
+  assert.equal(f.upgrades(), 1);
+  assert.equal(f.wsBodies.length, 1);
+  assert.equal(f.posts.length, 1);
+  assert.deepEqual(f.posts[0].input, f.wsBodies[0].input);
+});
+
+test("WS close 1009 after metadata still uses the normal retry path", async t => {
+  const f = await setup(t, { ws: (socket, _body, n) => {
+    if (n === 1) {
+      socket.send(JSON.stringify({ type: "response.metadata", headers: {} }));
+      socket.close(1009);
+    } else {
+      for (const event of events("resp_retry")) socket.send(JSON.stringify(event));
+    }
+  } });
+  const result = await f.api.streamSimple(f.selected, context(), opts).result();
+  assert.equal(result.responseId, "resp_retry", result.errorMessage);
+  assert.equal(f.upgrades(), 2);
+  assert.equal(f.posts.length, 0);
+});
+
 test("output-free WS disconnect falls back with one start event", async t => {
   const f = await setup(t, { ws: socket => {
     socket.send(JSON.stringify({ type: "response.created", response: { id: "resp_abandoned" } }));
@@ -174,7 +258,7 @@ for (const kind of ["text", "tool", "thinking"] as const) {
         : { type: "message", id: "msg_1", role: "assistant", content: [] };
       socket.send(JSON.stringify({ type: "response.output_item.added", output_index: 0, item }));
       // Close immediately: receipt of buffered output must also block retry.
-      socket.close();
+      socket.close(kind === "text" ? 1009 : 1000);
     } });
     const result = await f.api.streamSimple(f.selected, context(), opts).result();
     assert.equal(result.stopReason, "error");

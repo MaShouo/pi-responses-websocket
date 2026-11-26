@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createServer } from "node:http";
+import { createServer, type IncomingHttpHeaders } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test, type TestContext } from "node:test";
 import { WebSocketServer, type WebSocket } from "ws";
@@ -37,11 +37,13 @@ async function fixture(t: TestContext, reply: (socket: WebSocket, body: JsonObje
   const requests: JsonObject[] = [];
   const paths: string[] = [];
   const auth: (string | undefined)[] = [];
+  const headers: IncomingHttpHeaders[] = [];
   let connections = 0;
   wss.on("connection", (socket, req) => {
     connections++;
     paths.push(req.url!);
     auth.push(req.headers.authorization);
+    headers.push(req.headers);
     socket.on("message", raw => {
       const body = JSON.parse(raw.toString()) as JsonObject;
       requests.push(body);
@@ -59,7 +61,7 @@ async function fixture(t: TestContext, reply: (socket: WebSocket, body: JsonObje
     await new Promise<void>(resolve => wss.close(() => resolve()));
     await new Promise<void>(resolve => server.close(() => resolve()));
   });
-  return { api, selected, pool, requests, auth, paths, connections: () => connections };
+  return { api, selected, pool, requests, auth, paths, headers, connections: () => connections };
 }
 const options = { apiKey: "test-key", sessionId: "session-1", timeoutMs: 1000, transport: "websocket-cached" as const };
 
@@ -111,6 +113,43 @@ test("same-session request reuses socket and sends only new input with response 
   assert.equal(f.connections(), 1);
   assert.equal(f.requests[1].previous_response_id, "resp_1");
   assert.equal((f.requests[1].input as unknown[]).length, 1);
+});
+
+test("Codex v2 sends turn routing in frames without breaking cached continuation", async t => {
+  const f = await fixture(t, (socket, _body, n) => {
+    if (n === 1) {
+      send(socket, { type: "response.metadata", headers: { "X-Codex-Turn-State": ["route-first"] } });
+      send(socket, { type: "codex.response.metadata", headers: { "x-codex-turn-state": "route-later" } });
+    }
+    textReply(socket, `resp_${n}`);
+  });
+  const selected = { ...f.selected, headers: {
+    "OpenAI-Beta": "responses_websockets=2026-02-06",
+    "X-OpenAI-Internal-Codex-Responses-Lite": "true",
+  } };
+  const call = { ...options, onPayload: (body: unknown) => { (body as JsonObject).client_metadata = { custom: "kept" }; } };
+  const first = await f.api.streamSimple(selected, context(), call).result();
+  assert.equal(first.stopReason, "stop", first.errorMessage);
+  assert.equal(f.headers[0]["openai-beta"], "responses_websockets=2026-02-06");
+  assert.equal(f.headers[0]["x-openai-internal-codex-responses-lite"], undefined);
+  assert.equal(f.requests[0].stream, true);
+  const next = context([...context().messages.filter(m => m.role !== "system"), first, { role: "user", content: "next", timestamp: 2 }]);
+  const followup = await f.api.streamSimple(selected, next, call).result();
+  assert.equal(followup.stopReason, "stop", followup.errorMessage);
+  assert.equal(f.connections(), 1);
+  assert.equal(f.requests[1].previous_response_id, "resp_1");
+  assert.equal((f.requests[1].input as unknown[]).length, 1);
+  const metadata = { custom: "kept", ws_request_header_x_openai_internal_codex_responses_lite: "true" };
+  assert.deepEqual(f.requests[0].client_metadata, metadata);
+  assert.deepEqual(f.requests[1].client_metadata, { ...metadata, "x-codex-turn-state": "route-first" });
+
+  await f.api.streamSimple(selected, context(), { ...call, apiKey: "different-key" }).result();
+  assert.equal(f.connections(), 2);
+  assert.deepEqual(f.requests[2].client_metadata, metadata);
+  f.pool.beginUserTurn(options.sessionId);
+  await f.api.streamSimple(selected, context(), call).result();
+  assert.equal(f.connections(), 2);
+  assert.deepEqual(f.requests[3].client_metadata, metadata);
 });
 
 test("function call IDs and tool-result delta remain paired", async t => {

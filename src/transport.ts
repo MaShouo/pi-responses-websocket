@@ -5,12 +5,18 @@ import WebSocket from "ws";
 export type JsonObject = Record<string, unknown>;
 export interface ResponseBody extends JsonObject { input: unknown[] }
 export interface WireEvent extends JsonObject { type: string }
-export interface UserTurnTransport { useSse: boolean }
+export interface UserTurnTransport { useSse: boolean; codexTurnStates: Map<string, string> }
 
 export class WebSocketTransportError extends Error {
   constructor(message: string, readonly fallbackAllowed = true, options?: ErrorOptions) {
     super(message, options);
     this.name = "WebSocketTransportError";
+  }
+}
+export class WebSocketMessageTooLargeError extends WebSocketTransportError {
+  constructor(detail: string) {
+    super(`WebSocket request exceeds the peer's message size limit (${detail})`);
+    this.name = "WebSocketMessageTooLargeError";
   }
 }
 export class WebSocketHandshakeError extends WebSocketTransportError {
@@ -62,12 +68,14 @@ interface Entry {
   key?: string;
   busy: boolean;
   disposed?: boolean;
+  maxMessageBytes?: number;
   continuation?: Continuation;
   idleTimer?: ReturnType<typeof setTimeout>;
 }
 export interface ConnectOptions {
   url: string;
   headers: Record<string, string>;
+  poolScope?: string;
   sessionId?: string;
   signal?: AbortSignal;
   connectTimeoutMs?: number;
@@ -93,7 +101,7 @@ export class ResponsesSocketPool {
   // Keep this independent of socket lifetime: idle recycling and failed dials
   // must not reset SSE affinity while tools are still executing.
   beginUserTurn(sessionId?: string): UserTurnTransport {
-    const turn = { useSse: false };
+    const turn: UserTurnTransport = { useSse: false, codexTurnStates: new Map() };
     if (sessionId) this.userTurns.set(sessionId, turn);
     return turn;
   }
@@ -131,7 +139,7 @@ export class ResponsesSocketPool {
   async acquire(options: ConnectOptions): Promise<SocketLease> {
     checkAbort(options.signal);
     const key = options.sessionId ? createHash("sha256")
-      .update(canonical([options.url, options.headers, options.sessionId])).digest("hex") : undefined;
+      .update(canonical([options.url, options.headers, options.sessionId, options.poolScope])).digest("hex") : undefined;
     let entry = key ? this.entries.get(key) : undefined;
     if (entry && !entry.busy && entry.socket.readyState === WebSocket.OPEN) {
       clearTimeout(entry.idleTimer);
@@ -158,6 +166,11 @@ export class ResponsesSocketPool {
       let handshake: { status: number; headers: Record<string, string> } | undefined;
       socket.once("upgrade", response => {
         handshake = { status: response.statusCode ?? 101, headers: responseHeaders(response.headers) };
+        const advertised = handshake.headers["x-codex-websocket-max-message-bytes"];
+        if (advertised !== undefined && /^\d+$/.test(advertised)) {
+          const bytes = Number(advertised);
+          if (Number.isSafeInteger(bytes)) created.maxMessageBytes = bytes;
+        }
       });
       try {
         await new Promise<void>((resolve, reject) => {
@@ -217,7 +230,7 @@ export class SocketLease {
   receivedOutput = false;
   constructor(private entry: Entry, private options: ConnectOptions, private releaseEntry: (keep: boolean) => void) {}
 
-  async *events(body: ResponseBody, cached: boolean): AsyncGenerator<WireEvent> {
+  async *events(body: ResponseBody, cached: boolean, projectFrame?: (body: ResponseBody) => ResponseBody): AsyncGenerator<WireEvent> {
     this.requestBody = body;
     const previous = this.entry.continuation;
     let frame = body;
@@ -233,6 +246,7 @@ export class SocketLease {
     let failure: Error | undefined;
     let wake: (() => void) | undefined;
     let terminal = false;
+    let receivedFrame = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const fail = (error: Error) => { failure ??= error; wake?.(); };
     const resetTimer = () => {
@@ -242,6 +256,7 @@ export class SocketLease {
     };
     const onMessage = (data: WebSocket.RawData) => {
       if (terminal || failure) return;
+      receivedFrame = true;
       try {
         const parsed: unknown = JSON.parse(data.toString());
         if (!parsed || typeof parsed !== "object" || typeof (parsed as WireEvent).type !== "string") {
@@ -263,7 +278,13 @@ export class SocketLease {
     };
     const onError = (error: Error) => { if (!terminal) fail(new WebSocketTransportError(error.message, !this.entry.disposed, { cause: error })); };
     const onClose = (code: number) => {
-      if (!terminal) fail(new WebSocketTransportError(`WebSocket closed before response completed (code ${code})`, !this.entry.disposed && code !== 1008));
+      if (terminal) return;
+      // A 1009 after a response frame is ambiguous; keep the normal disconnect rules.
+      if (code === 1009 && !receivedFrame && !this.entry.disposed) {
+        fail(new WebSocketMessageTooLargeError("close code 1009"));
+      } else {
+        fail(new WebSocketTransportError(`WebSocket closed before response completed (code ${code})`, !this.entry.disposed && code !== 1008));
+      }
     };
     const onAbort = () => fail(abortError());
     socket.on("message", onMessage);
@@ -272,8 +293,15 @@ export class SocketLease {
     this.options.signal?.addEventListener("abort", onAbort, { once: true });
     try {
       checkAbort(this.options.signal);
+      // Measure the actual UTF-8 request after continuation and wire-only metadata.
+      const payload = JSON.stringify({ ...(projectFrame?.(frame) ?? frame), type: "response.create" });
+      const limit = this.entry.maxMessageBytes;
+      if (limit !== undefined) {
+        const bytes = Buffer.byteLength(payload, "utf8");
+        if (bytes > limit) throw new WebSocketMessageTooLargeError(`${bytes} bytes > ${limit} bytes`);
+      }
       resetTimer();
-      socket.send(JSON.stringify({ ...frame, type: "response.create" }), error => { if (error) onError(error); });
+      socket.send(payload, error => { if (error) onError(error); });
       while (true) {
         checkAbort(this.options.signal);
         const event = queue.shift();
